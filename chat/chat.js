@@ -22,15 +22,13 @@ const firebaseConfig = {
 // allow-listed in database.rules.json — keep the two in sync.
 const CHAT_ROOMS = {
   chat1: { label: 'chat',                     encrypted: false },
-  chat2: { label: 'k-pop finger heart emoji', encrypted: true  },
-  chat3: { label: 'Mung Bao Discussion.',     encrypted: true  },
+  chat2: { label: 'private',                 encrypted: true  },
 };
 
 const KDF_ITERATIONS = 200000;
 
 let roomKey        = null;    // CryptoKey for the current encrypted room, or null
 let roomKeyChecked = false;   // have we verified the key against existing messages?
-let decryptedCache = new Map();   // messageKey -> { text, replyText }, reset per room
 
 function b64(bytes) {
   let s = '';
@@ -495,88 +493,111 @@ function enterRoom(roomId, label, key) {
   attachRoom(roomId);
 }
 
+const MESSAGE_PAGE_SIZE = 200;
+const MESSAGE_GROUP_GAP_MS = 7 * 60 * 1000;
+
 function attachRoom(roomId) {
   titlePrimed    = false;
   roomKeyChecked = false;
   lastSeenMsgKey = null;
   latestMsgKey   = null;
-  decryptedCache = new Map();
 
-  chatMessagesRef = firebaseDb.ref('chats/' + roomId + '/messages').limitToLast(200);
-  chatOnValueCb = chatMessagesRef.on('value', async (snap) => {
+  const messages = firebaseDb.ref('chats/' + roomId + '/messages').orderByKey();
+  const live = chatMessagesRef = messages.limitToLast(MESSAGE_PAGE_SIZE);
+  const key = roomKey;
+  let items = [];
+  let hasOlder = false;
+  let loading = false;
+  let revision = 0;
+
+  async function readPage(snap, stats) {
+    const rows = [];
+    snap.forEach(child => {
+      const msg = child.val();
+      if (msg) rows.push({ key: child.key, view: msg });
+    });
+    if (!key) return rows;
+    const cached = new Map(items.slice(-MESSAGE_PAGE_SIZE).map(row => [row.key, row]));
+    return Promise.all(rows.map(async row => {
+      if (cached.has(row.key)) return cached.get(row.key);
+      const msg = row.view;
+      msg.text = await safeDecrypt(key, msg.text, stats);
+      if (msg.replyTo && msg.replyTo.text) {
+        msg.replyTo.text = await safeDecrypt(key, msg.replyTo.text, null);
+      }
+      return row;
+    }));
+  }
+
+  function display(next, prepend) {
+    const list = chatMessagesEl;
+    const top = list.scrollTop;
+    const follow = !prepend && (!items.length || list.scrollHeight - list.clientHeight - top <= 32);
+    const height = list.scrollHeight;
+
+    // Only the live window can change during a send.
+    const offset = Math.max(0, items.length - MESSAGE_PAGE_SIZE);
+    const append = !prepend && items.length <= next.length &&
+      items.slice(offset).every((row, i) => row.key === next[offset + i].key);
+    const start = append ? items.length : 0;
+    if (!append) list.innerHTML = '';
+    items = next;
+    let previous = start ? items[start - 1].view : null;
+    for (let i = start; i < items.length; i++) {
+      const { key, view } = items[i];
+      if (view.ts && (!previous || new Date(view.ts).toDateString() !== new Date(previous.ts).toDateString())) {
+        renderDaySeparator(view.ts);
+        previous = null;
+      }
+      const gap = previous ? view.ts - previous.ts : NaN;
+      const grouped = gap >= 0 && gap < MESSAGE_GROUP_GAP_MS && view.uid && view.uid === previous.uid && !view.replyTo &&
+        !view.text?.startsWith('/me ') && !previous.text?.startsWith('/me ');
+      renderMessage(key, view, grouped);
+      previous = view;
+    }
+    if (prepend) list.scrollTop = top + list.scrollHeight - height;
+    else list.scrollTop = follow ? list.scrollHeight : top;
+  }
+  async function loadOlder() {
+    if (loading || !hasOlder || !items.length || chatMessagesEl.scrollTop > 120) return;
+    loading = true;
     try {
-      const raw = [];
-      snap.forEach(child => {
-        const val = child.val();
-        if (val) raw.push({ key: child.key, msg: val });   // skip null/incomplete entries defensively
-      });
+      const snap = await messages.endBefore(items[0].key).limitToLast(MESSAGE_PAGE_SIZE).once('value');
+      if (chatMessagesRef !== live) return;
+      const page = await readPage(snap, null);
+      if (chatMessagesRef !== live) return;
+      hasOlder = snap.numChildren() === MESSAGE_PAGE_SIZE;
+      if (page.length && items.length) display(page.concat(items), true);
+    } catch (err) {
+      console.warn('[chat] failed to load older messages', err);
+      if (chatMessagesRef === live) showRateWarn('Could not load older messages. Scroll up to retry.');
+    } finally {
+      loading = false;
+    }
+  }
 
-      // decrypt (encrypted rooms only) before rendering — in parallel, and
-      // skip anything we've already decrypted in a previous snapshot, so a
-      // single new message doesn't mean re-decrypting the whole room again
+  chatMessagesEl.onscroll = loadOlder;
+  chatOnValueCb = live.on('value', async snap => {
+    const version = ++revision;
+    try {
       const stats = { ok: 0, fail: 0 };
-      const items = await Promise.all(raw.map(async (r) => {
-        const m = r.msg;
-        let text = m.text;
-        let replyText = m.replyTo && m.replyTo.text;
-        if (roomKey) {
-          const cached = decryptedCache.get(r.key);
-          if (cached) {
-            text = cached.text;
-            replyText = cached.replyText;
-          } else {
-            text = await safeDecrypt(roomKey, m.text, stats);
-            if (m.replyTo && m.replyTo.text) replyText = await safeDecrypt(roomKey, m.replyTo.text, null);
-            decryptedCache.set(r.key, { text: text, replyText: replyText });
-          }
-        }
-        return {
-          key: r.key,
-          view: {
-            uid: m.uid, user: m.user, ts: m.ts, text: text,
-            replyTo: m.replyTo ? { id: m.replyTo.id, user: m.replyTo.user, text: replyText } : undefined,
-          },
-        };
-      }));
-
-      // a room this listener no longer owns (user navigated away mid-decrypt)
-      if (currentRoom !== roomId) return;
-
-      // wrong password: nothing decrypted, everything failed -> bounce
-      if (roomKey && !roomKeyChecked) {
+      const page = await readPage(snap, stats);
+      if (chatMessagesRef !== live || version !== revision) return;
+      if (key && !roomKeyChecked) {
         roomKeyChecked = true;
         if (stats.ok === 0 && stats.fail > 0) { rejectRoomKey(roomId); return; }
       }
 
-      chatMessagesEl.innerHTML = '';
-      let newestKey = null;
-      let newestMsg = null;
-      let prevUid = null;
-      let prevAction = false;
-      let prevDay = null;
-      items.forEach(it => {
-        const v = it.view;
-        const isAction = !!(v.text && v.text.startsWith('/me '));
-        // a bare clock is ambiguous once a room spans days
-        const day = v.ts ? new Date(v.ts).toDateString() : null;
-        if (day && day !== prevDay) {
-          renderDaySeparator(v.ts);
-          prevDay = day;
-          prevUid = null;          // never group across a day boundary
-          prevAction = false;
-        }
-
-        const grouped = !isAction && !prevAction && !v.replyTo &&
-                        !!v.uid && v.uid === prevUid;
-        renderMessage(it.key, v, grouped);
-        prevUid    = isAction ? null : (v.uid || null);
-        prevAction = isAction;
-        newestKey = it.key;
-        newestMsg = v;
-      });
-      chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
-      updateUnreadTitle(newestKey, newestMsg);
-      markRoomRead(roomId, (newestMsg && typeof newestMsg.ts === 'number') ? newestMsg.ts : Date.now());
+      // Keep messages that have rolled out of the live window.
+      const full = snap.numChildren() === MESSAGE_PAGE_SIZE;
+      if (!items.length || !full) hasOlder = full;
+      let cut = items.length;
+      while (cut && full && items[cut - 1].key >= page[0].key) cut--;
+      display(full ? items.slice(0, cut).concat(page) : page, false);
+      const newest = page[page.length - 1];
+      updateUnreadTitle(newest?.key || null, newest?.view || null);
+      markRoomRead(roomId, newest?.view.ts ?? Date.now());
+      if (chatMessagesEl.scrollHeight <= chatMessagesEl.clientHeight) loadOlder();
     } catch (err) {
       console.error('[chat] failed to process message update', err);
     }
@@ -588,6 +609,8 @@ function attachRoom(roomId) {
   joinPresence(roomId);
   joinTyping(roomId);
 }
+
+
 
 // ---- missed-message tracking ------------------------------------
 function markRoomRead(roomId, ts) {
@@ -791,6 +814,7 @@ window.addEventListener('pagehide', () => {
 });
 
 function leaveRoom() {
+  if (chatMessagesEl) chatMessagesEl.onscroll = null;
   if (chatMessagesRef && chatOnValueCb) {
     try { chatMessagesRef.off('value', chatOnValueCb); } catch (e) {}
   }
@@ -823,7 +847,6 @@ function leaveRoom() {
   currentRoom     = null;
   roomKey         = null;
   roomKeyChecked  = false;
-  decryptedCache  = new Map();
 }
 
 function joinPresence(roomId) {

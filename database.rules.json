@@ -16,7 +16,7 @@
         },
         "lastRead": {
           "$roomId": {
-            ".write": "auth != null && auth.uid == $uid",
+            ".write": "auth != null && auth.uid == $uid && ($roomId == 'chat1' || $roomId == 'chat2')",
             ".validate": "newData.isNumber() && newData.val() > 0 && newData.val() <= (now + 60000)"
           }
         },
@@ -32,11 +32,11 @@
 
     "chats": {
       "$roomId": {
-        ".read": "auth != null && ($roomId == 'chat1' || $roomId == 'chat2' || $roomId == 'chat3')",
+        ".read": "auth != null && ($roomId == 'chat1' || $roomId == 'chat2')",
 
         "messages": {
           "$msgId": {
-            ".write": "auth != null && !data.exists() && newData.exists()",
+            ".write": "auth != null && ($roomId == 'chat1' || $roomId == 'chat2') && !data.exists() && newData.exists()",
             ".validate": "newData.hasChildren(['uid','user','text','ts']) && newData.child('uid').val() == auth.uid && newData.child('user').val() == root.child('users').child(auth.uid).child('username').val() && newData.child('ts').val() >= root.child('users').child(auth.uid).child('lastPost').val() && newData.child('ts').val() < (root.child('users').child(auth.uid).child('lastPost').val() + 2000)",
             "uid": {
               ".validate": "newData.isString()"
@@ -63,7 +63,7 @@
 
         "presence": {
           "$sessionId": {
-            ".write": "auth != null",
+            ".write": "auth != null && ($roomId == 'chat1' || $roomId == 'chat2')",
             ".validate": "newData.hasChildren(['uid','user','ts']) && newData.child('uid').val() == auth.uid && newData.child('user').val() == root.child('users').child(auth.uid).child('username').val()",
             "uid": {
               ".validate": "newData.isString()"
@@ -80,7 +80,7 @@
 
         "typing": {
           "$sessionId": {
-            ".write": "auth != null",
+            ".write": "auth != null && ($roomId == 'chat1' || $roomId == 'chat2')",
             ".validate": "newData.hasChildren(['uid','user','ts']) && newData.child('uid').val() == auth.uid && newData.child('user').val() == root.child('users').child(auth.uid).child('username').val()",
             "uid": {
               ".validate": "newData.isString()"

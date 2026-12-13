@@ -77,7 +77,7 @@
   font-weight: 400;
   font-style: normal;
   font-display: swap;
-  unicode-range: U+1424, U+1426, U+1432, U+148B, U+14A5, U+14AA, U+14AB, U+14BC, U+14EF;
+  unicode-range: U+1424, U+1450, U+146D, U+14AA, U+14C2, U+14ED;
 }
 
 @font-face {
@@ -86,7 +86,7 @@
   font-weight: 700;
   font-style: normal;
   font-display: swap;
-  unicode-range: U+1424, U+1426, U+1432, U+148B, U+14A5, U+14AA, U+14AB, U+14BC, U+14EF;
+  unicode-range: U+1424, U+1450, U+146D, U+14AA, U+14C2, U+14ED;
 }
 
 html, body {
@@ -373,9 +373,9 @@ html, body {
   animation: orbit-emerge 0.9s cubic-bezier(0.22, 0.68, 0.3, 1) 0.9s both;
 }
 
-/* solved like click me: 4 repeats, 2πr = 1445 user units */
+/* solved like click me: 5 repeats, 2πr = 1445 user units */
 .orbit-text.dock-orbit-text {
-  letter-spacing: 8.71px;
+  letter-spacing: 8.30px;
 }
 
 /* after the first open-and-return the user knows what the orb does, so the
